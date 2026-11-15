@@ -6,10 +6,12 @@ import { hashPassword } from '../lib/hash.js';
 import { HttpError } from '../lib/errors.js';
 import { requireAuth, requirePermission, type AuthenticatedRequest, type AuthenticatedUser } from '../middleware/auth.js';
 import { ADMIN_ROLES } from '../features/auth/permissions.js';
+import { lockEmail } from '../features/auth/authService.js';
+import { waitForPermissionSync } from '../features/auth/syncPermissions.js';
 
 const router = Router();
+router.use(waitForPermissionSync);
 router.use(requireAuth);
-
 
 const userInclude = { userRoles: { include: { role: true } } } satisfies Prisma.UserInclude;
 type UserRow = Prisma.UserGetPayload<{ include: typeof userInclude }>;
@@ -60,6 +62,12 @@ async function assertCanGrantRole(tx: Tx, actor: AuthenticatedUser, roleName: st
   return role;
 }
 
+// Serializes account changes per company, so two concurrent requests can't each remove "the other" manager.
+// `SELECT 1 FROM` avoids Prisma failing to read the function's void result.
+async function lockCompanyAccounts(tx: Tx, companyId: string) {
+  await tx.$queryRaw`SELECT 1 AS locked FROM pg_advisory_xact_lock(hashtext(${`company-accounts:${companyId}`}))`;
+}
+
 function audit(tx: Tx, actor: AuthenticatedUser, entityId: string, action: string, payload: Record<string, Prisma.InputJsonValue | null>) {
   return tx.auditLog.create({
     data: { companyId: actor.companyId, userId: actor.id, entityType: 'user', entityId, action, payload },
@@ -70,6 +78,8 @@ async function updateUser(actor: AuthenticatedUser, id: string, input: z.infer<t
   const passwordHash = input.password ? await hashPassword(input.password) : undefined;
 
   return prisma.$transaction(async (tx) => {
+    await lockCompanyAccounts(tx, actor.companyId);
+
     // Scoped by companyId, so a user from another company simply "does not exist".
     const target = await tx.user.findFirst({ where: { id, companyId: actor.companyId }, include: userInclude });
     if (!target) throw new HttpError(404, 'User not found');
@@ -82,7 +92,8 @@ async function updateUser(actor: AuthenticatedUser, id: string, input: z.infer<t
       throw new HttpError(409, 'You cannot change your own role or deactivate your own account');
     }
 
-    if ((newRoleName !== null || deactivating) && currentRole) await assertCanGrantRole(tx, actor, currentRole);
+    // Any change to an account (profile, password, role, active flag) needs authority over its current role.
+    if (currentRole) await assertCanGrantRole(tx, actor, currentRole);
     const newRole = newRoleName !== null ? await assertCanGrantRole(tx, actor, newRoleName) : null;
 
     const losesAdmin = currentRole !== null && ADMIN_ROLES.includes(currentRole) && target.isActive
@@ -156,13 +167,15 @@ router.post('/', requirePermission('users:write'), async (req: AuthenticatedRequ
   try {
     const actor = req.user!;
     const input = createSchema.parse(req.body);
-
-    // Login looks users up by email alone, so an email must be unique across all companies.
-    const taken = await prisma.user.findFirst({ where: { email: input.email }, select: { id: true } });
-    if (taken) throw new HttpError(409, 'This email is already registered');
-
     const passwordHash = await hashPassword(input.password);
+
     const user = await prisma.$transaction(async (tx) => {
+      // Login looks users up by email, so an email must be unique across all companies.
+      // The lock makes the check-then-create atomic, also against a concurrent signup with the same email.
+      await lockEmail(tx, input.email);
+      const taken = await tx.user.findFirst({ where: { email: input.email }, select: { id: true } });
+      if (taken) throw new HttpError(409, 'This email is already registered');
+
       const role = await assertCanGrantRole(tx, actor, input.role);
       const created = await tx.user.create({
         data: {

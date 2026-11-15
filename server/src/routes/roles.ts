@@ -3,9 +3,11 @@ import { z } from 'zod';
 import prisma from '../lib/prisma.js';
 import { HttpError } from '../lib/errors.js';
 import { ADMIN_ROLES, permissionKeys } from '../features/auth/permissions.js';
+import { waitForPermissionSync } from '../features/auth/syncPermissions.js';
 import { requireAuth, requirePermission, type AuthenticatedRequest } from '../middleware/auth.js';
 
 const router = Router();
+router.use(waitForPermissionSync);
 router.use(requireAuth);
 
 const updateSchema = z.object({ permissions: z.array(z.enum(permissionKeys)) });

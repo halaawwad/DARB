@@ -2,10 +2,14 @@ import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import request from 'supertest';
 import createApp from '../../src/app.js';
 import prisma from '../../src/lib/prisma.js';
+import { syncCompanyPermissions } from '../../src/features/auth/syncPermissions.js';
 
 const run = Date.now().toString(36);
 const password = 'Passw0rd!123';
-const slugs = [`users-a-${run}`, `users-b-${run}`];
+const slugs = [
+  `users-a-${run}`, `users-b-${run}`, `users-c-${run}`, `users-d-${run}`, `users-e-${run}`,
+  `race-1-${run}`, `race-2-${run}`,
+];
 
 type Session = { token: string; userId: string; companyId: string };
 type Employee = { id: string; email: string; token: string };
@@ -176,5 +180,70 @@ describe('roles', () => {
     });
     expect(grant.status).toBe(200);
     expect((await createEmployee({ ...a, token: rep.token }, 'manager', 'climber')).status).toBe(403);
+  });
+});
+
+describe('security regressions from PR review', () => {
+  it('a user with users:write cannot take over a manager account', async () => {
+    const d = await register(slugs[3]);
+    const repD = await makeEmployee(d, 'sales_rep', 'rep-d');
+    const repRole = await roleId(d, 'sales_rep');
+    const grant = await request(server).put(`/api/v1/roles/${repRole}/permissions`).set(bearer(d.token))
+      .send({ permissions: ['company:read', 'customers:read', 'orders:read', 'users:read', 'users:write'] });
+    expect(grant.status).toBe(200);
+
+    const managerPath = `/api/v1/users/${d.userId}`;
+    expect((await request(server).put(managerPath).set(bearer(repD.token)).send({ password: 'Takeover123!' })).status).toBe(403);
+    expect((await request(server).put(managerPath).set(bearer(repD.token)).send({ firstName: 'Hacked' })).status).toBe(403);
+    expect((await request(server).post('/api/v1/auth/login').send({ email: `manager-${slugs[3]}@example.com`, password })).status).toBe(200);
+  });
+
+  it('never lets concurrent requests remove the last active manager', async () => {
+    const c = await register(slugs[2]);
+    const second = await makeEmployee(c, 'manager', 'manager2-c');
+
+    const results = await Promise.all([
+      request(server).delete(`/api/v1/users/${second.id}`).set(bearer(c.token)),
+      request(server).delete(`/api/v1/users/${c.userId}`).set(bearer(second.token)),
+    ]);
+
+    expect(results.filter((r) => r.status === 204)).toHaveLength(1);
+    const activeManagers = await prisma.user.count({
+      where: { companyId: c.companyId, isActive: true, userRoles: { some: { role: { name: { in: ['manager', 'admin'] } } } } },
+    });
+    expect(activeManagers).toBe(1);
+  });
+
+  it('concurrent signups with the same email create exactly one account', async () => {
+    const email = `race-${run}@example.com`;
+    const signup = (slug: string) => request(server).post('/api/v1/auth/register')
+      .send({ companyName: 'Race', companySlug: slug, firstName: 'R', lastName: 'R', email, password });
+
+    const results = await Promise.all([signup(slugs[5]), signup(slugs[6])]);
+    expect(results.map((r) => r.status).sort()).toEqual([201, 409]);
+    expect(await prisma.user.count({ where: { email } })).toBe(1);
+    expect((await request(server).post('/api/v1/auth/login').send({ email, password })).status).toBe(200);
+  });
+
+  it('backfills new permission keys for older companies without undoing role edits', async () => {
+    const e = await register(slugs[4]);
+    const adminKeys = ['users:read', 'users:write', 'roles:write'];
+
+    // Simulate a company created before this PR.
+    await prisma.rolePermission.deleteMany({ where: { permission: { companyId: e.companyId, key: { in: adminKeys } } } });
+    await prisma.permission.deleteMany({ where: { companyId: e.companyId, key: { in: adminKeys } } });
+    expect((await request(server).get('/api/v1/users').set(bearer(e.token))).status).toBe(403);
+
+    // A deliberate edit that must survive the sync.
+    const repRole = await prisma.role.findFirstOrThrow({ where: { companyId: e.companyId, name: 'sales_rep' } });
+    await prisma.rolePermission.deleteMany({ where: { roleId: repRole.id, permission: { key: 'customers:write' } } });
+
+    await syncCompanyPermissions(prisma, e.companyId);
+    await syncCompanyPermissions(prisma, e.companyId); // running twice changes nothing
+
+    expect((await request(server).get('/api/v1/users').set(bearer(e.token))).status).toBe(200);
+    const repKeys = (await prisma.rolePermission.findMany({ where: { roleId: repRole.id }, include: { permission: true } }))
+      .map((entry) => entry.permission.key);
+    expect(repKeys).not.toContain('customers:write');
   });
 });

@@ -5,27 +5,36 @@ import {
   type EmployeeCreateInput,
   type EmployeeUpdateInput,
 } from '@/services/http/adminService';
-import { refreshUser } from '@/store/authStore';
+import { refreshUser, useAuthStore } from '@/store/authStore';
+import type { AuthUser } from '@/types';
+
+/** Cache entries are keyed by company and user, so one account is never served another account's cached data. */
+export function sessionScope(user: AuthUser | undefined): string {
+  return user ? `${user.companyId}:${user.id}` : 'signed-out';
+}
+
+const useSessionScope = () => useAuthStore((s) => sessionScope(s.user));
 
 export const adminKeys = {
-  employees: ['admin', 'employees'] as const,
-  roles: ['admin', 'roles'] as const,
+  all: ['admin'] as const,
+  employees: (scope: string) => ['admin', scope, 'employees'] as const,
+  roles: (scope: string) => ['admin', scope, 'roles'] as const,
 };
 
 /** `enabled` stays false in demo mode (no token) or without the permission. */
-export const useEmployees = (enabled = true) =>
-  useQuery({ queryKey: adminKeys.employees, queryFn: () => adminService.listEmployees(), enabled });
+export function useEmployees(enabled = true) {
+  const scope = useSessionScope();
+  return useQuery({ queryKey: adminKeys.employees(scope), queryFn: () => adminService.listEmployees(), enabled });
+}
 
-export const useRoleList = (enabled = true) =>
-  useQuery({ queryKey: adminKeys.roles, queryFn: () => adminService.listRoles(), enabled });
+export function useRoleList(enabled = true) {
+  const scope = useSessionScope();
+  return useQuery({ queryKey: adminKeys.roles(scope), queryFn: () => adminService.listRoles(), enabled });
+}
 
 function useRefreshAdminData() {
   const queryClient = useQueryClient();
-  return () =>
-    Promise.all([
-      queryClient.invalidateQueries({ queryKey: adminKeys.employees }),
-      queryClient.invalidateQueries({ queryKey: adminKeys.roles }),
-    ]);
+  return () => queryClient.invalidateQueries({ queryKey: adminKeys.all });
 }
 
 export function useCreateEmployee() {

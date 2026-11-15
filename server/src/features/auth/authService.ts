@@ -5,6 +5,7 @@ import { HttpError } from '../../lib/errors.js';
 import { Prisma } from '@prisma/client';
 import { provisionCompanyPermissions } from './permissions.js';
 
+
 export async function login(email: string, password: string, companySlug?: string) {
   const users = await prisma.user.findMany({
     where: { email, ...(companySlug ? { company: { slug: companySlug } } : {}) },
@@ -78,6 +79,14 @@ export async function addSeedUser(input: { companyId: string; email: string; pas
   return user;
 }
 
+/**
+ * Serializes everything that creates a user with this email (signup and "add employee"),
+ * so two concurrent requests can never both pass the "is this email free?" check.
+ */
+export async function lockEmail(tx: Prisma.TransactionClient, email: string) {
+  await tx.$queryRaw`SELECT 1 AS locked FROM pg_advisory_xact_lock(hashtext(${`user-email:${email.trim().toLowerCase()}`}))`;
+}
+
 export async function registerCompany(input: {
   companyName: string;
   companySlug: string;
@@ -89,8 +98,9 @@ export async function registerCompany(input: {
 }) {
   const passwordHash = await hashPassword(input.password);
 
-   const existingUser = await prisma.user.findFirst({ where: { email: input.email }, select: { id: true } });
-   if (existingUser) throw new HttpError(409, 'This email is already registered');
+  // Fast path for a friendly message; the locked check below is the real guard.
+  const existingUser = await prisma.user.findFirst({ where: { email: input.email }, select: { id: true } });
+  if (existingUser) throw new HttpError(409, 'This email is already registered');
 
   let company;
   try {
@@ -107,16 +117,21 @@ export async function registerCompany(input: {
     const managerRole = await prisma.role.findUniqueOrThrow({
       where: { companyId_name: { companyId: company.id, name: 'manager' } },
     });
-    await prisma.user.create({
-      data: {
-        companyId: company.id,
-        email: input.email,
-        passwordHash,
-        firstName: input.firstName,
-        lastName: input.lastName,
-        phone: input.phone,
-        userRoles: { create: { roleId: managerRole.id } },
-      },
+    await prisma.$transaction(async (tx) => {
+      await lockEmail(tx, input.email);
+      const taken = await tx.user.findFirst({ where: { email: input.email }, select: { id: true } });
+      if (taken) throw new HttpError(409, 'This email is already registered');
+      await tx.user.create({
+        data: {
+          companyId: company.id,
+          email: input.email,
+          passwordHash,
+          firstName: input.firstName,
+          lastName: input.lastName,
+          phone: input.phone,
+          userRoles: { create: { roleId: managerRole.id } },
+        },
+      });
     });
   } catch (error) {
     // Don't leave a half-created company behind; everything else cascades from it.
