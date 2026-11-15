@@ -12,7 +12,6 @@ import { radius } from '@/theme/radius';
 import { spacing } from '@/theme/spacing';
 import { haptics } from '@/utils/haptics';
 
-
 export default function LoginScreen() {
   const router = useRouter();
   const { colors } = useTheme();
@@ -42,7 +41,6 @@ export default function LoginScreen() {
     Keyboard.dismiss();
     try {
       const user = await signIn({ email, password });
-      console.log(user.permissions);
       haptics.medium();
       if (user.role) router.replace(homeRoute(user.role));
     } catch (error) {
@@ -75,8 +73,6 @@ export default function LoginScreen() {
       </AppText>
 
       <View style={{ gap: spacing.md }}>
-
-
         <AppText variant="label">{t('login.email')}</AppText>
         <TextInput
           value={email}
@@ -114,7 +110,7 @@ export default function LoginScreen() {
 
         <AppButton label={t('login.toSignup')} variant="ghost" disabled={submitting} onPress={() => router.push('/signup')} />
         {__DEV__ && (
-            <AppButton label={t('login.demo')} variant="ghost" disabled={submitting} onPress={() => router.push('/role')} />
+          <AppButton label={t('login.demo')} variant="ghost" disabled={submitting} onPress={() => router.push('/role')} />
         )}
       </View>
     </Screen>

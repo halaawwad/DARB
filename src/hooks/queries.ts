@@ -38,7 +38,8 @@ export const useUsers = () => useQuery({ queryKey: queryKeys.users, queryFn: () 
 export function useTodayPlan(userId?: string) {
   return useQuery({
     queryKey: queryKeys.plan(userId ?? 'none'),
-    queryFn: () => services.users.todayPlan(userId!),
+    // Managers and accountants have no route plan; React Query rejects `undefined`, so "no plan" is `null`.
+    queryFn: async () => (await services.users.todayPlan(userId!)) ?? null,
     enabled: Boolean(userId),
   });
 }
